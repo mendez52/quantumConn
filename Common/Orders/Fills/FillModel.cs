@@ -16,6 +16,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using QuantConnect.Data;
 using QuantConnect.Data.Market;
 using QuantConnect.Python;
 using QuantConnect.Orders.Fees;
@@ -292,13 +293,13 @@ namespace QuantConnect.Orders.Fills
             var prices = GetPricesCheckingPythonWrapper(asset, orderDirection);
             var pricesEndTimeUtc = prices.EndTime.ConvertToUtc(asset.Exchange.TimeZone);
 
-            // If the order would be filled on stale (fill-forward / already past) data: for coarse resolutions
-            // (hour/daily) wait for fresh data, e.g. the next bar to close, instead of filling at a stale price
-            // (the latest bar is the stale previous close when a market order is placed mid-bar). For finer
-            // resolutions (minute/second/tick) keep the previous behavior of filling on the stale price with a warning.
+            // If the order would be filled on stale (fill-forward / already past) data, wait for fresh data instead of
+            // filling at a stale price when the latest data is more than one resolution bar behind the current time
+            // (e.g. the first bar of the session after the open, or an intraday data gap). Otherwise fill on the stale
+            // price with a warning.
             if (pricesEndTimeUtc.Add(Parameters.StalePriceTimeSpan) < order.Time)
             {
-                if (ShouldWaitForFreshData(asset))
+                if (ShouldWaitForFreshDataOnStale(asset, pricesEndTimeUtc, utcTime))
                 {
                     return fill;
                 }
@@ -988,6 +989,45 @@ namespace QuantConnect.Orders.Fills
         {
             var configs = Parameters.ConfigProvider.GetSubscriptionDataConfigs(asset.Symbol);
             return configs.Count > 0 && configs.All(x => x.Resolution == Resolution.Hour || x.Resolution == Resolution.Daily);
+        }
+
+        /// <summary>
+        /// Determines whether a market order that would be filled on stale data should wait for fresh data instead of
+        /// filling on the stale price. The order waits when the latest available data is more than one subscribed
+        /// resolution span behind the current time, i.e. the data is older than a single bar so a newer one is still
+        /// expected. This is independent of the time of day: it covers the market open (the first bar of the session
+        /// has not been emitted yet) as well as any intraday data gap larger than the resolution.
+        ///
+        /// Coarse resolutions (hour/daily) always wait, since there the stale bar is the previous close and the gap to
+        /// the current time can be smaller than the resolution while a fresh bar is still expected. Tick subscriptions
+        /// never wait, since there is no bar to expect.
+        /// </summary>
+        /// <param name="asset">Security being filled</param>
+        /// <param name="dataEndTimeUtc">End time, in UTC, of the latest data available for the fill</param>
+        /// <param name="currentTimeUtc">Current time of the security, in UTC</param>
+        protected bool ShouldWaitForFreshDataOnStale(Security asset, DateTime dataEndTimeUtc, DateTime currentTimeUtc)
+        {
+            if (ShouldWaitForFreshData(asset))
+            {
+                return true;
+            }
+
+            // Use the lowest (finest) subscribed resolution to size a single bar. Internal configurations are included
+            // because, even though their data is not sent to the algorithm, they still drive the security cache and the
+            // data used for the fill.
+            var resolutionSpan = Parameters.ConfigProvider
+                .GetSubscriptionDataConfigs(asset.Symbol, includeInternalConfigs: true)
+                .GetHighestResolution()
+                .ToTimeSpan();
+
+            // Tick data has no bar to wait for (zero span)
+            if (resolutionSpan == TimeSpan.Zero)
+            {
+                return false;
+            }
+
+            // Wait when the latest available data is more than one resolution bar behind the current time
+            return currentTimeUtc - dataEndTimeUtc > resolutionSpan;
         }
 
         /// <summary>
